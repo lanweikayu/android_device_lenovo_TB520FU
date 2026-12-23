@@ -26,6 +26,10 @@
 #
 
 on init
+    # TWRP temporarily mounts the ROM over /vendor. Keep the ramdisk libraries
+    # reachable without pinning a logical partition after that mount goes away.
+    mkdir /mnt/twrp-vendor-lib64 0755 root root
+    mount none /vendor/lib64 /mnt/twrp-vendor-lib64 bind
     write /sys/class/backlight/panel0-backlight/brightness 200
     setprop sys.usb.configfs 1
     loglevel 7
@@ -45,22 +49,29 @@ on fs
     # BootControlClient::WaitForService() during metadata decryption.
     start boot-qti
 
-on property:twrp.modules.loaded=true
+# Keep TWRP property triggers outside /vendor/etc/init. Fastbootd does not
+# decrypt /data. In recovery, wait for QSEE and the ROM security patch levels.
+on property:vendor.gatekeeper.is_security_level_spu=0 && property:ro.twrp.fastbootd=0
+    start vendor.gatekeeper_default
+
+on property:vendor.sys.listeners.registered=true && property:twrp.modules.loaded=true && property:ro.twrp.fastbootd=0
+    start keymint-qti
+
+on property:sys.listeners.registered=true && property:twrp.modules.loaded=true && property:ro.twrp.fastbootd=0
+    start keymint-qti
+
+on property:twrp.modules.loaded=true && property:ro.twrp.fastbootd=0
     # Mount persist
     mkdir /mnt/vendor/persist
     mount ext4 /dev/block/bootdevice/by-name/persist /mnt/vendor/persist ro
 
     # Disable selinux for firmware loading
     write /sys/fs/selinux/enforce 0
-    # Load adsp
+    # Do not block init (including USB and HAL startup) on the firmware loader.
     start load-adsp
-    wait_for_prop vendor.adsp_loaded 1
-    start health-hal-2-1
 
-    start qseecomd
-    # KeyMint HAL (needed for metadata/FBE decryption) is only functional once
-    # qseecomd has registered the TEE listeners.
-    start keymint-qti
+on property:vendor.adsp_loaded=1
+    start health-hal-2-1
 
 service load-adsp /system/bin/load-adsp.sh
     user root
@@ -69,15 +80,13 @@ service load-adsp /system/bin/load-adsp.sh
     oneshot
     seclabel u:r:recovery:s0
 
-import /init.recovery.qcom_decrypt.rc
-
 # Qualcomm QSEECom daemon. Registers TEE listeners (sys.listeners.registered)
 # and loads the keymaster/keymint trusted application; the KeyMint AIDL HAL
 # hangs without it, which makes /data (metadata encrypted) unmountable.
 service qseecomd /system/bin/qseecomd
     user root
     group root drmrpc
-    setenv LD_LIBRARY_PATH /vendor/lib64:/vendor/lib:/system/lib64:/system/lib:/sbin
+    setenv LD_LIBRARY_PATH /mnt/twrp-vendor-lib64:/system/lib64:/sbin
     socket notify-topology stream 660 system drmrpc
     class core
     disabled
